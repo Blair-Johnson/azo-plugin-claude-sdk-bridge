@@ -15,7 +15,7 @@ an explicitly live parent bridge may contact Claude. The key is read only from
 AZO_CLAUDE_BRIDGE_KEY, never from argv. Output contains no response/prompt text.
 
 This uses production Runtime, UserInputHandler, LLMCaller, FrontendDriver,
-InteractiveSessionIO.send_user_text, and SubprocessLLMDriver with the native
+SessionIO.send on user_text, and SubprocessLLMDriver with the native
 Anthropic provider worker. The subclass only observes real calls; it does not
 replace the worker, cancellation, or provider adapter.
 """
@@ -80,29 +80,53 @@ class MeasuredLLMDriver(SubprocessLLMDriver):
     def __init__(self, state_ref):
         super().__init__("*", "anthropic", context="spawn")
         self._state_ref = state_ref
+        self._obs_lock = threading.Lock()
+        self._op_procs = {}
+        self._submissions_by_op = {}
         self.submissions = []
         self.cancellations = []
         self._done_ops = set()
 
     def submit(self, op_id, req):
         started = time.monotonic()
-        super().submit(op_id, req)
-        self.submissions.append({
+        record = {
             "op_id": op_id,
             "at": started,
-            "returned": time.monotonic(),
-            "process": self._proc,
+            "returned": None,
+            "process": None,
             "steering_seen": any(
                 message.get("role") == "user"
                 and STEERING_PROMPT in str(message.get("content", ""))
                 for message in getattr(req, "messages", ())
             ),
-        })
+        }
+        with self._obs_lock:
+            self._submissions_by_op[op_id] = record
+            self.submissions.append(record)
+        super().submit(op_id, req)
+        with self._obs_lock:
+            record["returned"] = time.monotonic()
+            if record["process"] is None and op_id in self._op_procs:
+                record["process"] = self._op_procs[op_id]
+
+    def _send_active_call(self, active, queued):
+        proc = active.worker.proc
+        with self._obs_lock:
+            self._op_procs[active.op_id] = proc
+            record = self._submissions_by_op.get(active.op_id)
+            if record is not None:
+                record["process"] = proc
+        super()._send_active_call(active, queued)
 
     def cancel(self, op_id):
-        process = self._proc
+        with self._cond:
+            active = self._active.get(op_id)
+            was_active = active is not None
+            process = active.worker.proc if active is not None else None
+        if process is None:
+            with self._obs_lock:
+                process = self._op_procs.get(op_id)
         started = time.monotonic()
-        was_active = self._active is not None and self._active.op_id == op_id
         super().cancel(op_id)
         finished = time.monotonic()
         state = self._state_ref()
@@ -148,10 +172,11 @@ def run_benchmark(args):
     from agent_utils.core.session import Session
     from agent_utils.features.core import core_feature
     from agent_utils.runtime import Runtime, TimerDriver
+    from agent_zoo.core.feature_state import session_state
     from agent_zoo.drivers.frontend import FrontendDriver
     from agent_zoo.events import SessionReady, UserMessage
     from agent_zoo.features.turn import turn_orchestration_feature
-    from agent_zoo.transport.interactive import InteractiveSessionIO
+    from agent_zoo.transport.interactive import CONTROL_CHANNEL, USER_TEXT_CHANNEL
     from agent_zoo.transport.session_io import SessionIO
 
     base_url = loopback_url(args.base_url)
@@ -163,12 +188,12 @@ def run_benchmark(args):
     errors = []
     stop = threading.Event()
     session_io = SessionIO(session_id=args.session_id)
-    interactive = InteractiveSessionIO(session_io)
     thread = None
 
     session = Session(system_prompt="Follow the latest user instruction. Synthetic benchmark only.")
-    session.state._session_id = args.session_id
-    session.state._instance_id = "runtime-steering-inst"
+    smeta = session_state(session.state)
+    smeta.session_id = args.session_id
+    smeta.instance_id = "runtime-steering-inst"
     session.pipeline = (
         PipelineBuilder()
         .add(core_feature())
@@ -234,7 +259,7 @@ def run_benchmark(args):
                         errors.append("first_inference_not_pending_at_injection")
                         break
                     timings["user_text_sent"] = time.monotonic()
-                    interactive.send_user_text(STEERING_PROMPT)
+                    session_io.send(USER_TEXT_CHANNEL, {"text": STEERING_PROMPT})
                     break
                 stop.wait(0.01)
             if stop.wait(max(0, deadline - time.monotonic())):
@@ -243,7 +268,7 @@ def run_benchmark(args):
         except Exception as error:
             errors.append(type(error).__name__)
         # Failure-only cleanup, not a success-path interrupt or steering aid.
-        interactive.send_control("shutdown")
+        session_io.send(CONTROL_CHANNEL, {"type": "shutdown"})
         runtime.stop()
 
     try:
@@ -280,6 +305,8 @@ def run_benchmark(args):
             "first_worker_exited": bool(cancellation and cancellation["worker_exited"]),
             "worker_replaced": (
                 len(driver.submissions) == 2
+                and driver.submissions[0]["process"] is not None
+                and driver.submissions[1]["process"] is not None
                 and driver.submissions[0]["process"] is not driver.submissions[1]["process"]
             ),
             "only_steered_answer_applied": applied_count == 1 and replies == [STEERED],

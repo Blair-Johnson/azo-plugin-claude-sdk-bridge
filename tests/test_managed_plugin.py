@@ -233,6 +233,29 @@ def test_feature_builds_through_real_pipeline_builder_and_default_builder(plugin
     assert_pipeline_sans_io(session.pipeline)
 
 
+@pytest.mark.parametrize("mode", ["default", "chat", "rlm"])
+def test_common_plugin_loads_across_unified_modes(tmp_path, mode):
+    from agent_zoo.pipelines import build_session_builder
+
+    plugin_root = tmp_path / "plugins"
+    common = plugin_root / "common"
+    common.mkdir(parents=True)
+    shutil.copy(PLUGIN, common / "claude_sdk_bridge.py")
+
+    session = Session()
+    pipeline, drivers = build_session_builder(
+        session,
+        config=config(),
+        agent_kind=mode,
+        include_plugins=True,
+        plugin_root=plugin_root,
+        include_llm_drivers=False,
+    )
+    assert any(type(c).__name__ == "ManagedBridge" for c in pipeline.components)
+    assert any(type(d).__name__ == "BridgeDriver" for d in drivers)
+    assert_pipeline_sans_io(pipeline)
+
+
 @pytest.mark.parametrize("cfg", [
     {}, {"llm": {"models": {}}},
     {"llm": {"models": {"ordinary": {"tags": ["claude"]}}}},

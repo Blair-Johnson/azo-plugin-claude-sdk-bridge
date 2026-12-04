@@ -12,7 +12,13 @@ import sys
 # The read-only journal loader is a host diagnostic, not part of this plugin.
 # Resolve its checkout from the selected host interpreter, never sibling paths.
 import agent_zoo
-sys.path.insert(0, str(Path(agent_zoo.__file__).resolve().parents[1]))
+_agent_zoo_path = Path(agent_zoo.__file__).resolve()
+_repo_root = next(
+    (parent for parent in _agent_zoo_path.parents
+     if (parent / 'scripts/diagnostics/large_session_projection_probe.py').is_file()),
+    _agent_zoo_path.parents[2],
+)
+sys.path.insert(0, str(_repo_root))
 from scripts.diagnostics.large_session_projection_probe import load_readonly
 
 parser = argparse.ArgumentParser(description=__doc__)

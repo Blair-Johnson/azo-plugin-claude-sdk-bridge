@@ -9,7 +9,7 @@ import subprocess
 import sys
 import time
 
-from agent_zoo.cli.wsctl import AzoWs
+from agent_zoo.transport.ws_client import AzoWs
 
 
 def processes():
@@ -27,8 +27,13 @@ def descendants(pid):
         found |= new
 
 
+def _state_dict(obs, key):
+    value = obs.state.get(key)
+    return value if isinstance(value, dict) else {}
+
+
 def answered(obs, marker):
-    status = obs.state_value("core.status", {})
+    status = _state_dict(obs, "core.status")
     if status.get("error_text"):
         raise RuntimeError("Backend reported an error")
     complete = not status.get("spinner", {}).get("active", True)
@@ -38,12 +43,12 @@ def answered(obs, marker):
 
 async def run(args):
     from agent_zoo import llm
-    if Path(llm.__file__).resolve().parent.parent.parent != args.expected_source.resolve():
+    if not Path(llm.__file__).resolve().is_relative_to(args.expected_source.resolve()):
         raise RuntimeError("Unexpected installed source")
     env = dict(os.environ)
     env.pop("PYTHONPATH", None)
     ws = AzoWs.launch(project="claude-managed-acceptance", model=args.model[0],
-                      use_pixi=False, modern=True, extra_args=["--home", str(args.home)], env=env,
+                      use_pixi=False, auto_subscribe=True, extra_args=["--home", str(args.home)], env=env,
                       startup_timeout_s=60, shutdown_timeout_s=15)
     owned, passed, stage = {}, False, "startup"
     try:
@@ -69,11 +74,11 @@ async def run(args):
                               "elapsed_s": round(time.monotonic() - before, 3)}), flush=True)
         if args.check_usage:
             stage = "usage"
-            status = ws.observation().state_value("core.status", {})
+            status = _state_dict(ws.observation(), "core.status")
             meter = status.get("token_count_estimate")
             await ws.slash("/usage")
-            await ws.wait_until(lambda obs: obs.state_value("core.inspector", {}).get("title") == "Token Usage", timeout=10)
-            body = ws.observation().state_value("core.inspector", {}).get("body", "")
+            await ws.wait_until(lambda obs: _state_dict(obs, "core.inspector").get("title") == "Token Usage", timeout=10)
+            body = _state_dict(ws.observation(), "core.inspector").get("body", "")
             counters = {label: int(value.replace(",", "")) for label, value in
                         re.findall(r"\*\*([^*]+):\*\* ([\d,]+)", body)}
             print(json.dumps({"kind": "usage", "meter": meter,
@@ -86,7 +91,7 @@ async def run(args):
         passed = True
     except Exception as error:
         obs = ws.observation()
-        status = obs.state_value("core.status", {})
+        status = _state_dict(obs, "core.status")
         print(json.dumps({"kind": "failure", "stage": stage, "error_type": type(error).__name__,
                           "status": {key: status.get(key) for key in ("activity", "model_name", "pending_count")},
                           "error": re.sub(r"(?:sk-[\w-]+|[a-zA-Z0-9_-]{40,})", "[redacted]", str(status.get("error_text", "")))[:1800],
@@ -94,7 +99,10 @@ async def run(args):
                                     for item in obs.transcript_items()[-8:]]}), flush=True)
     finally:
         if not await ws.close():
-            await ws.force_close()
+            proc = ws._process
+            if proc is not None and proc.returncode is None:
+                proc.kill()
+            await ws.close()
             passed = False
         for _ in range(30):
             live = processes()
